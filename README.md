@@ -184,7 +184,7 @@ This is a hostname filter for ordinary web traffic, not a full containment syste
 - **Raw-IP connections** with no SNI or Host header are dropped by Cua's rule before they reach the proxy. They are blocked, but they do not appear in the report.
 - **Domain fronting** through an allowed CDN name is not detected. The proxy checks the SNI; if a shared edge serves a different site inside the TLS session, the proxy cannot see it.
 - **Allowed hosts are reachable in full.** Anything on `github.com` (including someone else's repository) is reachable if `github.com` is on the list. Exact names only, so keep lists short.
-- **VM reboot not re-tested after the per-Space change.** The units are enabled and the guest map is rebuilt by the sync service within about 2 seconds of a Space start, and a full reboot passed before per-Space lists were added, but the current version has not been through a reboot.
+- **VM reboot not re-tested after the per-Space change.** The units are enabled and the guest map is rebuilt by the sync service within about 2 seconds of a Space start, but the current version has not been through a VM reboot.
 - **GUI Spaces were tested with curl only,** not a browser. A browser may need extra hosts (CDNs, fonts, redirects); a page that needs a host outside the list will fail. Add the host to that Space's file.
 - **A few seconds between Space start and policy** exist while `space_up.sh` applies the policy. Do not run anything in the Space during that time.
 - Tested on one Mac, with Cua 0.9.0, once. It has not had an independent security review. Treat it as a useful layer, not a guarantee, and do not put secrets in a Space that is running code you have not reviewed.
