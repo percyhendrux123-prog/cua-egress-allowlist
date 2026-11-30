@@ -4,7 +4,7 @@ After=docker.service dnsmasq.service
 [Service]
 ExecStartPre=/bin/bash /usr/local/lib/cua-egress/egress_dns_conf.sh %i
 ExecStart=/usr/sbin/dnsmasq -k --conf-file=/run/cua-egress/dnsmasq-%i.conf --pid-file=
-ExecReload=/bin/bash -c '/usr/local/lib/cua-egress/egress_dns_conf.sh %i && kill -HUP $MAINPID'
+ExecReload=/bin/bash -c '/bin/bash /usr/local/lib/cua-egress/egress_dns_conf.sh %i && kill -HUP $MAINPID'
 Restart=always
 RestartSec=2
 [Install]
