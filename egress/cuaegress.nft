@@ -1,0 +1,22 @@
+# Loaded by cua-egress-sync.service. Seats = MACs of Spaces that have a `cua spaces egress` policy.
+add table inet cuaegress
+delete table inet cuaegress
+table inet cuaegress {
+  set seats { type ether_addr; }
+  # Guest DNS goes to 192.168.5.1 (the VM's resolver, allowed by the cua policy). Seats get our
+  # filtered resolver instead. (nat must be at the normal dstnat priority; lower ones do not run here.)
+  chain nat_pre {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "docker0" ether saddr @seats udp dport 53 redirect to :5353
+    iifname "docker0" ether saddr @seats tcp dport 53 redirect to :5353
+  }
+  # Seats may talk to the VM itself only on the proxy ports and the filtered DNS (blocks ssh etc.).
+  chain in {
+    type filter hook input priority 0; policy accept;
+    iifname "docker0" ether saddr @seats ct state established,related accept
+    iifname "docker0" ether saddr @seats udp dport 5353-5399 accept
+    iifname "docker0" ether saddr @seats tcp dport 5353-5399 accept
+    iifname "docker0" ether saddr @seats tcp dport { 80, 443 } accept
+    iifname "docker0" ether saddr @seats drop
+  }
+}

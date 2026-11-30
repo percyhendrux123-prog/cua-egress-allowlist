@@ -1,0 +1,2 @@
+# browser (GUI) Space: only these hostnames. Exact names only; add sites one line at a time.
+example.com

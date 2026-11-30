@@ -1,0 +1,9 @@
+[Unit]
+Description=cua-egress nft redirect + seat sync
+After=docker.service
+[Service]
+ExecStart=/bin/bash /usr/local/lib/cua-egress/egress_sync.sh
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

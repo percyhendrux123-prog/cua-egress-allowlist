@@ -1,0 +1,9 @@
+[Unit]
+Description=cua-egress allowlist proxy (HTTP Host / TLS SNI) for seat Spaces
+After=docker.service network-online.target
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/cua-egress/egress_proxy.py
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
