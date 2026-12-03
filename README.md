@@ -1,6 +1,9 @@
 # cua-egress-allowlist
 
-A hostname allowlist for outbound network traffic from [Cua](https://github.com/trycua/cua) local Spaces, plus a runner that executes code you have not reviewed inside a locked Space and tells you which hosts it tried to reach.
+- **What it does:** limits a Cua local Space's outbound traffic to the hostnames you list (filtered DNS plus a proxy that checks TLS SNI and the HTTP Host header), and runs code you haven't reviewed inside a locked Space with a report of every host it tried to reach.
+- **Why it matters:** an IP rule can't tell GitHub or a package host apart from the thousands of sites sharing their addresses. Filtering by name can.
+- **Run it:** once installed (see Quick start), `bin/space_quarantine.sh coder demo "bash probe.sh"` writes a Markdown report of hosts reached and blocked. Needs macOS with Cua and its colima VM.
+- **Tests:** `tests/check.sh` runs the local checks (shell syntax, shellcheck, proxy unit tests) with no VM or network. A sample report from a live Space is below.
 
 This project is not affiliated with, endorsed by, or supported by Cua or trycua. It is an add-on that sits next to Cua's own egress policy.
 
