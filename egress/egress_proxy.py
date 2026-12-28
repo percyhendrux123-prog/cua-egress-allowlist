@@ -5,14 +5,15 @@ Seat Spaces (those with a `cua spaces egress` policy) can reach only 172.17.0.1 
 plus DNS. The filtered DNS (cua-egress-dns) answers 172.17.0.1 for allowlisted names and REFUSES
 everything else, so allowed sites land here: port 80 = plain HTTP (checks the Host header), port 443 =
 TLS (checks the SNI in the ClientHello). The upstream connection is made BY NAME from this proxy, never
-to an IP the guest chose, so a guest cannot reach a blocked site by IP or by lying in DNS.
+to an IP the guest chose, so a guest cannot reach a blocked site by IP or by lying in DNS. A listed name that
+resolves to a private, loopback or link-local address is refused too.
 Allowlist: /etc/cua-egress/allow.txt (exact hostnames, one per line, # comments) for the default (code) seats. Spaces with
 their own file /etc/cua-egress/allow.d/SPACE.txt use that instead. Which Space a guest IP belongs to comes from
 /run/cua-egress/ipmap ("IP SPACE" lines, written by egress_sync.sh from docker); an IP not in the map is denied.
 Lists are re-read live.
 stdlib only.
 """
-import asyncio, os, socket, struct, sys, time
+import asyncio, ipaddress, os, re, socket, struct
 
 ALLOW_FILE = os.environ.get("CUA_EGRESS_ALLOW", "/etc/cua-egress/allow.txt")
 BIND = os.environ.get("CUA_EGRESS_BIND", "172.17.0.1")
@@ -21,6 +22,9 @@ IDLE = 600
 
 ALLOW_DIR = os.environ.get("CUA_EGRESS_ALLOW_DIR", "/etc/cua-egress/allow.d")
 IPMAP = os.environ.get("CUA_EGRESS_IPMAP", "/run/cua-egress/ipmap")
+
+# What a hostname may look like. Anything else is refused, and never printed raw into the log.
+NAME = re.compile(r"(?=.{1,253}\.?\Z)[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))*\.?\Z")
 
 _files = {}   # path -> (mtime, frozenset of hosts)
 _ipmap = {"mtime": 0, "map": {}}
@@ -60,7 +64,15 @@ def space_of(ip):
 
 
 def allowed(host, peer):
-    """(ok, space). Unknown guest IP or missing list = deny (fail closed)."""
+    """(ok, space). Unknown guest IP, or a list or map that is missing or can't be read = deny (fail closed)."""
+    try:
+        return _allowed(host, peer)
+    except (OSError, ValueError) as e:
+        log(f"DENY {peer}: cannot read the allowlist or the guest map ({type(e).__name__})")
+        return False, None
+
+
+def _allowed(host, peer):
     sp = space_of(peer)
     if sp is None or "/" in sp:
         return False, sp
@@ -93,9 +105,25 @@ async def pipe(r, w):
             pass
 
 
+def shown(host):
+    """The name for the log. A guest picks it, so anything odd is quoted: it can't start a new line."""
+    return host if host is None or NAME.match(host) else ascii(host[:80]).replace(" ", "_")
+
+
+async def public_ip(host, port):
+    """The first public IPv4 address of a listed name. The caller dials this address, not the name again."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_global and not ip.is_multicast:
+            return str(ip)
+    raise PermissionError("no public address")
+
+
 async def splice(cr, cw, host, port, first):
     try:
-        ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port, family=socket.AF_INET), 15)
+        ip = await asyncio.wait_for(public_ip(host, port), 10)
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(ip, port, family=socket.AF_INET), 15)
     except Exception as e:
         log(f"FAIL {host}:{port} upstream {type(e).__name__}")
         cw.close()
@@ -124,7 +152,7 @@ def parse_sni(rec):
                 while q + 3 <= p + l:
                     nt, nl = rec[q], struct.unpack(">H", rec[q + 1:q + 3])[0]
                     if nt == 0:
-                        return rec[q + 3:q + 3 + nl].decode("ascii", "ignore").lower()
+                        return rec[q + 3:q + 3 + nl].decode("latin-1").lower()
                     q += 3 + nl
             p += l
     except Exception:
@@ -142,9 +170,9 @@ async def handle_tls(cr, cw):
         cw.close()
         return
     sni = parse_sni(rec)
-    ok, sp = allowed(sni, peer) if sni else (False, space_of(peer))
+    ok, sp = allowed(sni, peer) if sni and NAME.match(sni) else (False, "-")
     if not ok:
-        log(f"DENY tls {peer} sni={sni} space={sp}")
+        log(f"DENY tls {peer} sni={shown(sni)} space={sp}")
         cw.close()
         return
     log(f"ALLOW tls {peer} {sni} space={sp}")
@@ -162,19 +190,23 @@ async def handle_http(cr, cw):
             buf += chunk
         head, sep, body = buf.partition(b"\r\n\r\n")
         lines = head.split(b"\r\n")
-        host = None
+        host, hosts = None, 0
         keep = [lines[0]]
+        target = lines[0].split(b" ")[1] if lines[0].count(b" ") == 2 else b""
+        clean = target.startswith((b"/", b"*")) and b"\n" not in head.replace(b"\r\n", b"") and b"\r" not in head.replace(b"\r\n", b"")
         for ln in lines[1:]:
             k = ln.split(b":", 1)[0].strip().lower()
             if k == b"host":
-                host = ln.split(b":", 1)[1].strip().decode("ascii", "ignore").lower().split(":")[0]
+                host = ln.split(b":", 1)[1].strip().decode("latin-1").lower().split(":")[0]
+                hosts += 1
             if k in (b"connection", b"proxy-connection", b"upgrade"):
                 continue  # one request per connection so a later Host cannot dodge the check
             keep.append(ln)
         keep.append(b"Connection: close")
-        ok, sp = allowed(host, peer) if (sep and host) else (False, space_of(peer))
+        # One Host header and a plain path: two names in one request could mean one to us and another upstream.
+        ok, sp = allowed(host, peer) if (sep and clean and hosts == 1 and NAME.match(host)) else (False, "-")
         if not ok:
-            log(f"DENY http {peer} host={host} space={sp}")
+            log(f"DENY http {peer} host={shown(host)} space={sp}")
             cw.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 28\r\nConnection: close\r\n\r\nblocked by cua-egress policy")
             await cw.drain()
             cw.close()

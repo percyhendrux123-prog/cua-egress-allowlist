@@ -67,7 +67,7 @@ cleanup() {
   rm -rf "$WORK" "$LOCK"
 }
 trap cleanup EXIT
-trap 'echo "interrupted"; exit 130' INT TERM
+trap 'echo "interrupted"; exit 130' INT TERM HUP
 
 # ---- resolve target (host side only)
 NOTE_EXCL=""
@@ -84,7 +84,10 @@ if printf '%s' "$TARGET" | grep -qE '^https://'; then
   DISPLAY_TARGET="$URL @ $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null)"
 else
   [ -e "$TARGET" ] || die "target not found: $TARGET"
-  SRC=$(cd "$(dirname "$TARGET")" && pwd -P)/$(basename "$TARGET")
+  # follow links first, so a harmless-looking link to a key is judged by what it points at
+  SRC=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$TARGET") || die "cannot resolve target"
+  HOME=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$HOME")
+  case "$HOME/" in "${SRC%/}/"*) die "target refused (it holds your home directory): $SRC";; esac
   case "$SRC" in
     /|"$HOME"|"$HOME/.ssh"*|"$HOME/.aws"*|"$HOME/.gnupg"*|"$HOME/.config"*|"$HOME/Library"*|/etc*|/private/etc*|/Volumes)
       die "target refused (credentials/system area): $SRC";;
@@ -150,7 +153,7 @@ case $EXIT in 124) EXIT_NOTE="TIMED OUT after ${TMO}s";; 137) EXIT_NOTE="killed"
 
 # ---- pull proxy + DNS logs for the window
 vm sudo journalctl -u cua-egress-proxy --since "@$T0" --until "@$T1" -o cat --no-pager 2>/dev/null | tr -d '\r' > "$WORK/proxy.log"
-vm sudo journalctl -u cua-egress-dns   --since "@$T0" --until "@$T1" -o cat --no-pager 2>/dev/null | tr -d '\r' > "$WORK/dns.log"
+vm sudo journalctl -u cua-egress-dns -u "cua-egress-dns@$SPACE" --since "@$T0" --until "@$T1" -o cat --no-pager 2>/dev/null | tr -d '\r' > "$WORK/dns.log"
 
 # ---- stop the Space now (before reporting)
 "$CUA" spaces stop "$SPACE" >/dev/null 2>&1; SPACE_STARTED=0
@@ -180,7 +183,7 @@ for l in rd("proxy.log"):
 dns_ok = collections.Counter(); dns_ref = collections.Counter(); qtypes = collections.defaultdict(collections.Counter)
 lines = rd("dns.log"); i = 0
 while i < len(lines):
-    m = re.match(r"^dnsmasq\[\d+\]: query\[(\w+)\] (\S+) from (\S+)$", lines[i])
+    m = re.match(r"^dnsmasq\[\d+\]: query\[(\w+)\] (.+) from (\S+)$", lines[i])
     if m and m.group(3) == ip:
         qt, name = m.group(1), m.group(2).lower().rstrip(".")
         nxt = lines[i+1] if i+1 < len(lines) else ""
@@ -212,6 +215,8 @@ else:
     verdict = "Made no network contact that the proxy or DNS saw."
 if E["Q_EXIT_NOTE"].startswith("TIMED"): verdict += f" The command timed out after {E['Q_TMO']}s."
 out = rd("out.txt"); tail = out[-80:]
+# longer than any run of backticks in the output, so the code under test can't close the block and write its own report
+fence = "`" * max(3, 1 + max([len(m) for l in tail for m in re.findall(r"`+", l)] or [0]))
 def esc(s): return s.replace("|", "\\|")
 r = []
 r.append(f"# Quarantine report: {os.path.basename(E['Q_REPORT'])[:-3]}\n")
@@ -238,8 +243,8 @@ if blocked:
         r.append(f"| {h} | {'; '.join(how)} | {d['dns'] + d['proxy']} |")
 else: r.append("_none_")
 if fails: r.append("\nUpstream connection failures after an allowed request: " + ", ".join(f"{h} x{n}" for h, n in fails.items()))
-r.append(f"\n## Output (last {len(tail)} of {len(out)} lines)\n\n```text")
-r.extend(tail); r.append("```\n")
+r.append(f"\n## Output (last {len(tail)} of {len(out)} lines)\n\n{fence}text")
+r.extend(tail); r.append(fence + "\n")
 r.append("## Raw network log for this run window\n\n```text")
 pl = [l for l in rd("proxy.log") if ip in l]
 dl = [re.sub(r"^dnsmasq\[\d+\]: ", "", l) for l in rd("dns.log") if ip in l or l.startswith("dnsmasq") and "config" in l]

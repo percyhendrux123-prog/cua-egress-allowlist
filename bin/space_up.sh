@@ -2,7 +2,8 @@
 # Start a Cua Space. For the egress-filtered Spaces (SEATS in egress/seats.conf) it also puts the egress
 # policy back, because cua refuses to start a stopped Space that still has one
 # ("must be recreated for its egress policy before it runs again"). Order: clear policy -> start ->
-# apply policy -> self-test (SELFTEST_URL must NOT load); on any failure the Space is stopped (fail closed).
+# apply policy -> self-test: from inside the Space, SELFTEST_URL must not load and its name must not resolve.
+# A test that could not run counts as a failure. On any failure the Space is stopped (fail closed).
 # Usage: space_up.sh <space>      Last line of output on success: "Started local:<space>. (egress allowlist enforced)"
 # Known quirk: a gvisor 'filestore' error on the first start after a VM boot -> run it again ~45 s later.
 set -u
@@ -22,7 +23,18 @@ out=$("$CUA" spaces start "$s" 2>&1); rc=$?
 if ! "$CUA" spaces egress "$s" $POLICY >/dev/null 2>&1; then
   echo "EGRESS POLICY FAILED for $s: stopping it (fail closed)"; "$CUA" spaces stop "$s" >/dev/null 2>&1; exit 3
 fi
-if "$CUA" sandbox exec "$s" -- "curl -s -m 6 -o /dev/null ${SELFTEST_URL:-https://example.org/} && echo OPEN" 2>/dev/null | grep -q OPEN; then
-  echo "EGRESS NOT ENFORCED for $s (${SELFTEST_URL:-https://example.org/} reachable): stopping it (fail closed)"; "$CUA" spaces stop "$s" >/dev/null 2>&1; exit 4
-fi
+url="${SELFTEST_URL:-https://example.org/}"; host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')
+# The DNS filter follows a new Space within a few seconds, so an open answer is asked again before it counts.
+for _ in $(seq "${SELFTEST_TRIES:-10}"); do
+  t=$("$CUA" sandbox exec "$s" -- "getent hosts $host >/dev/null 2>&1; echo dns=\$?; curl -s -m 6 -o /dev/null $url; echo web=\$?" 2>/dev/null | tr -d '\r')
+  dns=$(printf '%s\n' "$t" | sed -n 's/^dns=//p'); web=$(printf '%s\n' "$t" | sed -n 's/^web=//p')
+  [ "$dns" = 2 ] && break
+  sleep 1
+done
+# getent: 2 = name not found. curl: 0 = it loaded; 6, 7, 28, 35, 52, 56 = no name, no route, time-out, cut off.
+case "$dns/$web" in
+  2/6|2/7|2/28|2/35|2/52|2/56) ;;
+  *) echo "EGRESS NOT ENFORCED for $s (self-test: dns=${dns:-no answer} web=${web:-no answer}): stopping it (fail closed)"
+     "$CUA" spaces stop "$s" >/dev/null 2>&1; exit 4;;
+esac
 echo "Started local:$s. (egress allowlist enforced)"
