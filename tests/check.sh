@@ -14,4 +14,5 @@ else
   echo "shellcheck not installed; skipped"
 fi
 python3 -B -W ignore::ResourceWarning tests/test_proxy.py || fail=1
+python3 -B -W ignore::ResourceWarning tests/test_wire.py || fail=1
 exit $fail

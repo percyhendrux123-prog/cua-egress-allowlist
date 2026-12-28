@@ -36,7 +36,8 @@ while true; do
       fi
       echo 'add rule inet cuaegress nat_pre iifname "docker0" ether saddr @seats udp dport 53 redirect to :5353'
       echo 'add rule inet cuaegress nat_pre iifname "docker0" ether saddr @seats tcp dport 53 redirect to :5353'
-    } | nft -f - && echo "seats now: ${macs:-none}"
+    } | nft -f - || { echo "nft update failed; trying again in 2 s"; sleep 2; continue; }
+    echo "seats now: ${macs:-none}"
     # ipmap: only seats (MAC in the cua policy set)
     tmp=/run/cua-egress/ipmap.tmp
     : > $tmp

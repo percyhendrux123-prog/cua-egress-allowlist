@@ -3,7 +3,7 @@
 - **What it does:** limits a Cua local Space's outbound traffic to the hostnames you list (filtered DNS plus a proxy that checks TLS SNI and the HTTP Host header), and runs code you haven't reviewed inside a locked Space with a report of every host it tried to reach.
 - **Why it matters:** an IP rule can't tell GitHub or a package host apart from the thousands of sites sharing their addresses. Filtering by name can.
 - **Run it:** once installed (see Quick start), `bin/space_quarantine.sh coder demo "bash probe.sh"` writes a Markdown report of hosts reached and blocked. Needs macOS with Cua and its colima VM.
-- **Tests:** `tests/check.sh` runs the local checks (shell syntax, shellcheck, proxy unit tests) with no VM or network. A sample report from a live Space is below.
+- **Tests:** `tests/check.sh` runs the local checks with no VM and no outside network. CI also loads the nftables file and queries the filtered DNS on Linux. A sample report from a live Space is below.
 
 This project is not affiliated with, endorsed by, or supported by Cua or trycua. It is an add-on that sits next to Cua's own egress policy.
 
@@ -14,8 +14,8 @@ Cua local Spaces are gVisor containers that run inside a colima VM on your Mac. 
 This add-on filters by name instead. A locked Space can reach only the hostnames you list, and nothing else:
 
 1. **Cua's policy** drops everything the Space sends except traffic to the VM's own bridge address (`172.17.0.1`) and the VM resolver.
-2. **Filtered DNS** (a second dnsmasq in the VM) answers only allowlisted names, pointing them at the proxy. Every other name gets `REFUSED`. Guest DNS is redirected to it with nftables.
-3. **A small proxy** (Python, standard library only) listens on ports 80 and 443 of the bridge address. It checks the HTTP `Host` header or the TLS SNI against the Space's allowlist, then opens the upstream connection by name itself. The Space never chooses the destination IP.
+2. **Filtered DNS** (a second dnsmasq in the VM) answers only allowlisted names and names under them, always with the proxy's address. Every other name gets `REFUSED`. It never passes a question on. Guest DNS is redirected to it with nftables.
+3. **A small proxy** (Python, standard library only) listens on ports 80 and 443 of the bridge address. It checks the HTTP `Host` header or the TLS SNI against the Space's allowlist, then looks the name up and connects itself. The Space never chooses the destination IP, and a listed name that points at a private, loopback or link-local address is refused. So is a request that carries two hosts.
 4. **Per-Space allowlists.** Each Space can have its own list, its own DNS port, and its own report. A Space with no list of its own uses the default `allow.txt`. An unknown guest IP or a missing list means deny.
 
 `bin/space_quarantine.sh` builds on this. It starts a locked Space, copies a target in, runs one command with a timeout, collects the proxy and DNS logs for that window, stops the Space, and writes a Markdown report of hosts reached and hosts blocked.
@@ -53,6 +53,7 @@ egress/allow.d/*.txt      per-Space allowlists (example: browser.txt)
 egress/cua-env.sh         where cua and colima live (overridable)
 demo/probe.sh             harmless quarantine target
 tests/check.sh            offline checks (no VM, no Space)
+tests/dns_check.sh        filtered DNS check on Linux (used by CI)
 ```
 
 ## Quick start
@@ -86,15 +87,15 @@ bin/space_quarantine.sh coder demo "bash probe.sh"
 # report: ./reports/YYYYMMDD-HHMMSS-coder-demo.md
 ```
 
-Use `bin/space_up.sh` for every locked Space. Cua refuses to start a stopped Space that still has an egress policy ("must be recreated for its egress policy"), so the wrapper clears the policy, starts the Space, re-applies the policy, then runs a self-test (`SELFTEST_URL` in `seats.conf` must not load). If anything fails it stops the Space. A bare `cua spaces start` on a locked Space fails; it never starts open. The first start after a VM boot can hit a gVisor "filestore" error; run it again about 45 seconds later.
+Use `bin/space_up.sh` for every locked Space. Cua refuses to start a stopped Space that still has an egress policy ("must be recreated for its egress policy"), so the wrapper clears the policy, starts the Space, re-applies the policy, then runs a self-test from inside the Space: `SELFTEST_URL` in `seats.conf` must not load, and its name must not resolve. The image needs `curl` and `getent`; a test that can't run counts as a failure. If anything fails it stops the Space. A bare `cua spaces start` on a locked Space fails; it never starts open. The first start after a VM boot can hit a gVisor "filestore" error; run it again about 45 seconds later.
 
 `space_quarantine.sh` options and paths:
 
 - `[--space NAME]`, `[--timeout SECONDS]` (default 300), or `space_quarantine.sh NAME TARGET "COMMAND"`.
 - `TARGET` is a local file or directory, or a plain public `https://` git URL. A URL is cloned on the host (shallow, no credentials, no hooks) and then copied in.
-- `.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`, `.pypirc`, `.aws` and `.ssh` are left out of the copy, and the report says how many. Targets under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, `~/Library`, `/etc`, or your home directory itself are refused. Packed size is capped at 200 MB.
+- `.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`, `.pypirc`, `.aws` and `.ssh` are left out of the copy, and the report says how many. That applies to folders: if you name one file, it is copied. Links are followed before the next check. Targets under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, `~/Library`, `/etc`, your home directory itself, or a folder that holds it are refused. Packed size is capped at 200 MB.
 - Only Spaces in `QUARANTINE_SPACES` (`seats.conf`) are accepted. A Space that is already running is refused, and only one run happens at a time.
-- The Space is always stopped at the end.
+- The Space is stopped at the end, also when the run fails or you interrupt it. A `kill -9` or a Mac that loses power skips that: check with `cua spaces ls`.
 - Reports go to `$QUARANTINE_REPORTS` (default `./reports`). Scratch files go to `$QUARANTINE_STAGE` (default `$XDG_CACHE_HOME/cua-quarantine` or `~/.cache/cua-quarantine`).
 - Paths to cua and colima can be overridden with `CUA`, `CUA_RUNTIME`, `CUA_COLIMA_DIR` (see `egress/cua-env.sh`).
 
@@ -103,7 +104,7 @@ Use `bin/space_up.sh` for every locked Space. Cua refuses to start a stopped Spa
 - Default list: edit `/etc/cua-egress/allow.txt` in the VM, then `systemctl restart cua-egress-dns`. The proxy rereads the file live.
 - Per-Space list: edit `/etc/cua-egress/allow.d/NAME.txt`, then `systemctl restart cua-egress-dns@NAME`.
 - Use `restart`, not `reload`, after a list change. dnsmasq rereads only its hosts files on SIGHUP, not its `address=` lines, so a `reload` rebuilds the config file and flushes the cache but leaves the running resolver on the old list. Observed: after a reload, a newly listed name was still `REFUSED` until a restart. A restart takes about 2 seconds.
-- Names are exact. `github.com` does not allow `api.github.com`.
+- Names are exact at the proxy. `github.com` does not allow `api.github.com`, even though the filtered DNS answers for it. Wildcards don't work.
 - Or edit the files in this repo and re-run `egress/install.sh install`; existing VM lists are not overwritten, so copy the changed list over by hand.
 
 ### Adding a Space
@@ -181,13 +182,21 @@ _Limits: connections to a raw IP with no SNI/Host header are dropped by cua befo
 
 A full run on the original setup also showed `curl --resolve example.com:443:172.17.0.1` denied by the proxy (`DENY tls sni=example.com`), `Host: example.com` over plain HTTP answered 403, and DNS to 8.8.8.8, ssh to the VM, and ping all failing.
 
-## Limits
+## Known limits
 
 This is a hostname filter for ordinary web traffic, not a full containment system. Know what it does not cover:
 
 - **Raw-IP connections** with no SNI or Host header are dropped by Cua's rule before they reach the proxy. They are blocked, but they do not appear in the report.
-- **Domain fronting** through an allowed CDN name is not detected. The proxy checks the SNI; if a shared edge serves a different site inside the TLS session, the proxy cannot see it.
+- **Domain fronting** through an allowed CDN name is not detected. The proxy checks the SNI; if a shared edge serves a different site inside the TLS session, the proxy cannot see it. The same goes for encrypted client hello (ECH): the proxy sees only the outer name.
 - **Allowed hosts are reachable in full.** Anything on `github.com` (including someone else's repository) is reachable if `github.com` is on the list. Exact names only, so keep lists short.
+- **An allowed host is a way out.** Code in the Space can upload to any listed site that takes uploads, such as a gist, a package or an issue.
+- **DNS depends on the redirect.** Until the sync service has seen a new Space (about 2 seconds), or if it is down when a Space starts, that Space's DNS goes to the VM's normal resolver, which can carry data out in lookups. `space_up.sh` tests for this and stops the Space. Starting a Space another way skips the test.
+- **IPv6, UDP and ICMP** are left to Cua's own policy. The proxy and DNS here are IPv4 only, on ports 53, 80 and 443. IPv6 has not been tested.
+- **It relies on how Cua 0.9.0 writes its nftables rules.** If a Cua update changes that, no Space is recognized, the proxy denies everything and `space_up.sh` stops the Space.
+- **An IP address freed by one Space and taken by another** can use the first one's list for up to 2 seconds.
+- **One Space can keep the others offline** by holding many connections open. There is no per-Space connection cap.
+- **The report quotes what the code printed.** Read the verdict and the network tables, not claims in the output.
+- **The newer checks** (DNS self-test, private-address refusal, own-list DNS in the report) are tested with local stand-ins, not yet on a live Space.
 - **VM reboot not re-tested after the per-Space change.** The units are enabled and the guest map is rebuilt by the sync service within about 2 seconds of a Space start, but the current version has not been through a VM reboot.
 - **Browser tested with Firefox** (the browser the Linux Space image ships) in one GUI Space, on four real public sites: each rendered with its images and fonts, and an unlisted site showed Firefox's "Server Not Found". A browser needs more hosts than the page's own name (CDNs, font hosts, image hosts). To build a list, load each page once in a normal browser and list the hosts it requests, then keep the ones the page needs to render; analytics and tracking hosts can stay out. A page that needs a host outside the list shows that piece missing. Firefox's own background hosts (settings sync, captive-portal check) are refused and logged, which is harmless. Chromium is untested.
 - **A few seconds between Space start and policy** exist while `space_up.sh` applies the policy. Do not run anything in the Space during that time.
@@ -195,7 +204,7 @@ This is a hostname filter for ordinary web traffic, not a full containment syste
 
 ## Local checks
 
-`tests/check.sh` runs `bash -n` on every script, byte-compiles the proxy, runs shellcheck if installed, and runs offline unit tests for SNI parsing and the per-Space allowlist choice. It does not start a Space or touch the VM.
+`tests/check.sh` runs `bash -n` on every script, byte-compiles the proxy, runs shellcheck if installed, and runs offline tests: SNI parsing, the allowlist choice, the proxy over local sockets, `space_up.sh` with a stand-in for `cua`, what the quarantine script refuses, and the report. It does not start a Space or touch the VM.
 
 ## Undo and uninstall
 
@@ -212,6 +221,10 @@ egress/install.sh uninstall
 ```
 
 `uninstall` does not clear Cua's own per-Space policies, so run step 1 first. To turn only the DNS query log off, remove the `log-queries` and `log-facility` lines from `egress/egress_dns_conf.sh` and re-run `egress/install.sh install`. Quarantine reports are plain Markdown files; delete them any time.
+
+## Security
+
+Report a security problem privately: see [SECURITY.md](SECURITY.md). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
